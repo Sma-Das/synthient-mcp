@@ -16,6 +16,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"github.com/Sma-Das/synthient-mcp/go/internal/config"
+	"github.com/Sma-Das/synthient-mcp/go/internal/mcpserver"
 )
 
 // Bounds for the identity provider's JWKS endpoint. A stalled or oversized
@@ -137,10 +138,16 @@ func protectedResourceHandler(cfg config.Config) http.Handler {
 	return auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
 		Resource:               cfg.MCPResourceURL,
 		AuthorizationServers:   []string{cfg.OAuthIssuerURL},
-		ScopesSupported:        cfg.OAuthRequiredScopes,
+		ScopesSupported:        supportedScopes(cfg),
 		BearerMethodsSupported: []string{"header"},
 		ResourceName:           "Synthient Intelligence MCP",
 	})
+}
+
+// supportedScopes advertises the required base scopes followed by the
+// granular Synthient scopes that narrow a caller's tools.
+func supportedScopes(cfg config.Config) []string {
+	return uniqueStrings(append(append([]string(nil), cfg.OAuthRequiredScopes...), mcpserver.SupportedOAuthScopes()...))
 }
 
 func resourceMetadataURL(resource string) string {

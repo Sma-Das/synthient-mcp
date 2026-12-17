@@ -115,6 +115,8 @@ Example MCP configuration:
 }
 ```
 
+Add `--read-only`, `--toolsets=<csv>`, or `--feed-scopes=<csv>` after `stdio` to narrow the tools; see [Per-caller scoping and narrowing](#per-caller-scoping-and-narrowing).
+
 The stdio transport reads credentials from the environment, writes only MCP protocol messages to stdout, and uses the same tools, validation, timeouts, and endpoint restrictions as HTTP.
 
 ## OAuth-protected HTTP
@@ -134,17 +136,39 @@ OAuth access tokens and Synthient credentials are deliberately separate. `SYNTHI
 | `get_account` | `GET /api/v4/account/me` | Reads account ownership, scopes, credits, and reset timing; credential fields are omitted |
 | `lookup_ip` | `GET /api/v4/lookup/ip/{ip}` or `POST /api/v4/lookup/ips` | Enriches 1–1,000 validated addresses, using discounted batch billing for multiple addresses |
 | `lookup_domain` | `GET /api/v4/lookup/domain/{domain}` | Retrieves Helios domain intelligence and consumes lookup credit |
-| `list_feed_streams` | local catalog | Lists seven snapshot feeds, aliases, live availability, and required scopes |
+| `list_feed_streams` | local catalog | Lists the feed streams the caller may use, with live availability and required scopes; no network call |
 | `list_feed_snapshots` | `GET /api/v4/feeds/.../export` | Lists daily and hourly Parquet snapshots with bounded cursor pagination |
-| `feed_snapshot_meta` | `GET /api/v4/feeds/.../export/{date}/meta` | Reads checksum, size, rows, and Parquet schema for one validated snapshot |
-| `sample_stream` | `GET /api/v4/feeds/.../stream` | Returns at most 50 filtered events, 1 MiB of output, or 15 seconds of live data |
-| `grpc_schema` | Synthient gRPC reflection | Returns a bounded service summary; descriptor JSON is optional and limited to 1 MiB |
+| `get_feed_snapshot_meta` | `GET /api/v4/feeds/.../export/{date}/meta` | Reads checksum, size, rows, and Parquet schema for one validated snapshot |
+| `sample_stream` | `GET /api/v4/feeds/.../stream` | Returns at most 50 filtered events, 64 KiB of output, or `STREAM_TIMEOUT_MS` (15 s by default) of live data |
+| `get_grpc_schema` | Synthient gRPC reflection | Returns a bounded service summary; descriptor JSON is optional and counts toward the 64 KiB cap |
+
+Every tool declares all four MCP annotations, and none is destructive (`destructiveHint: false`). `lookup_ip` and `lookup_domain` are metered, so they are marked `readOnlyHint: false` and `idempotentHint: false`; every other tool is `readOnlyHint: true` and `idempotentHint: true`. `list_feed_streams` reads a local catalog and is the only tool with `openWorldHint: false`.
 
 Tool names and response shapes follow Synthient's official MCP contract. Lookup tools are advertised conservatively as metered, non-idempotent operations so MCP clients do not assume that automatic retries are cost-free. The server never retries a lookup itself. Go's HTTP client may resend a single-address or domain `GET` once, if a reused upstream connection drops before any response arrives, so in that rare case Synthient could meter one lookup twice. Results use the official typed Synthient SDK models and include structured content plus a useful short text summary.
 
 Existing clients that used this project's pre-contract names can set `LEGACY_TOOL_NAMES=true` temporarily. This adds `synthient_account`, `synthient_lookup_ip`, `synthient_lookup_ips`, and `synthient_lookup_domain` as aliases; it does not replace the canonical tools. As in v0.1, the aliases return the JSON payload as their text content, so clients that parse the text keep working. Leave it disabled for new installations because duplicate tools add model-selection ambiguity. Remove the flag after migrating client prompts and allowlists.
 
+Structured results omit null, empty, internal-identifier, and UI-only fields, and every tool's output is capped at 64 KiB. Output that would exceed the cap is trimmed and marked `truncated: true`; output that cannot be trimmed to fit returns a tool error instead of an oversized result.
+
 The server deliberately does not expose snapshot downloads as MCP results. Parquet files are too large for model context; use Synthient's official CLI for download and checksum verification.
+
+## Per-caller scoping and narrowing
+
+The tool surface can be narrowed at three layers. Each layer can only hide tools, never expose a tool that an earlier layer hid, and hidden tools are not registered at all, so calling one fails without reaching Synthient.
+
+1. **Server configuration** sets the widest surface for every caller: `ENABLED_TOOLSETS` (comma-separated `account`, `lookup`, `feeds`, `grpc`), `READ_ONLY=true` to hide the metered lookups, and `SYNTHIENT_FEED_SCOPES` (for example `PROXY_FEEDS,HONEYPOT_DNS_FEED`) to limit feed tools to those streams. Empty values mean unrestricted; invalid names stop the server at startup.
+2. **OAuth scopes** (in `AUTH_MODE=oauth`) narrow per token. `synthient:account`, `synthient:lookup`, `synthient:feeds`, and `synthient:grpc` each grant one toolset; `synthient:read` grants account, feeds, and gRPC without lookups. Individual Synthient feed scopes such as `PROXY_FEEDS` or `HONEYPOT_DNS_FEED` grant the feed tools for those streams only. A token with none of these scopes, for example only `mcp:tools`, keeps the server-configured surface. Protected Resource Metadata advertises these scopes in `scopes_supported` alongside `OAUTH_REQUIRED_SCOPES`.
+3. **Request query parameters** on the HTTP endpoint narrow one connection: `/mcp?read_only=true` hides lookups and `/mcp?toolsets=account,feeds` keeps only those toolsets. `read_only` accepts only `true` or `false`. Unknown parameters (such as `?readonly=true`), repeated parameters, and invalid or empty values return HTTP 400 before any MCP or Synthient work happens, so a typo never silently leaves tools exposed.
+
+Stdio sessions accept the same narrowing as flags, applied on top of the environment configuration:
+
+```bash
+SYNTHIENT_API_KEY='your-synthient-api-key' ./go/synthient-mcp stdio --read-only --toolsets=account,feeds --feed-scopes=PROXY_FEEDS
+```
+
+Unknown flags, repeated list flags, invalid values, and extra arguments are rejected.
+
+Feed tools appear only when at least one allowed stream remains, and `sample_stream` only when an allowed stream supports live sampling, so `HONEYPOT_DNS_FEED` alone exposes the snapshot tools without `sample_stream`. The server `instructions` returned at initialization describe only the tools this caller can use, and mention lookup metering only when a lookup tool is exposed.
 
 ## Configuration
 
@@ -169,6 +193,9 @@ The server deliberately does not expose snapshot downloads as MCP results. Parqu
 | `MAX_CONCURRENT_PER_PRINCIPAL` | `2` | Per-API-key or per-OAuth-subject concurrency ceiling |
 | `MAX_REQUESTS_PER_MINUTE` | `120` | Per-principal fixed-window request limit; `0` disables it |
 | `LEGACY_TOOL_NAMES` | `false` | Add four pre-contract compatibility aliases alongside canonical tools |
+| `ENABLED_TOOLSETS` | empty (all) | Comma-separated toolsets to expose: `account`, `lookup`, `feeds`, `grpc` |
+| `READ_ONLY` | `false` | Hide tools that are not read-only, namely the metered `lookup_ip` and `lookup_domain` |
+| `SYNTHIENT_FEED_SCOPES` | empty (all) | Comma-separated Synthient feed scopes, such as `PROXY_FEEDS`, that limit the feed tools to those streams |
 | `SYNTHIENT_API_BASE_URL` | `https://api.synthient.com/api/v4/` | Test override; HTTP is accepted only for loopback |
 | `SYNTHIENT_GRPC_ENDPOINT` | `grpc.synthient.com:443` | TLS gRPC reflection endpoint fixed at server startup; MCP callers cannot override it |
 | `AUTH_MODE` | `api_key` | `api_key` for per-caller keys or `oauth` for a protected remote resource |

@@ -78,8 +78,18 @@ func TestGRPCSchemaOutputEnforcesServiceAndSizeBudgets(t *testing.T) {
 		t.Fatal("service budget was not enforced")
 	}
 
-	huge := &descriptorpb.FileDescriptorProto{Name: stringPointer(strings.Repeat("n", maxDescriptorBytes))}
+	huge := &descriptorpb.FileDescriptorProto{Name: stringPointer(strings.Repeat("n", maxToolOutputBytes))}
 	if _, err := grpcSchemaOutput(synthientsdk.GRPCSchemaResult{DescriptorSet: &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{huge}}}, false); err == nil {
 		t.Fatal("serialized summary budget was not enforced")
+	}
+
+	// A summary under the cap whose descriptor pushes the output over it.
+	large := &descriptorpb.FileDescriptorProto{Name: stringPointer(strings.Repeat("n", maxToolOutputBytes/2))}
+	result := synthientsdk.GRPCSchemaResult{DescriptorSet: &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{large}}}
+	if _, err := grpcSchemaOutput(result, false); err != nil {
+		t.Fatalf("summary under the cap was rejected: %v", err)
+	}
+	if _, err := grpcSchemaOutput(result, true); err == nil || !strings.Contains(err.Error(), "64 KiB") {
+		t.Fatalf("descriptor budget was not enforced: %v", err)
 	}
 }

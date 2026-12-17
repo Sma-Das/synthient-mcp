@@ -96,10 +96,7 @@ func newHandler(cfg config.Config, logger *slog.Logger, verifier auth.TokenVerif
 				apiClient,
 				stats,
 			).WithGRPCEndpoint(cfg.SynthientGRPCEndpoint).WithStreamHTTPClient(streamClient)
-			return mcpserver.New(client, schemaCache, mcpserver.Options{
-				LegacyToolNames: cfg.LegacyToolNames,
-				SampleTimeout:   cfg.StreamTimeout,
-			})
+			return mcpserver.New(client, schemaCache, callerOptions(cfg, request))
 		},
 		&mcp.StreamableHTTPOptions{
 			Stateless:                    true,
@@ -131,6 +128,7 @@ func newHandler(cfg config.Config, logger *slog.Logger, verifier auth.TokenVerif
 	if cfg.MaxRequestsPerMinute > 0 {
 		mcpRoute = limitRatePerPrincipal(cfg.MaxRequestsPerMinute, stats, mcpRoute)
 	}
+	mcpRoute = narrowFromQuery(mcpRoute)
 	mcpRoute = protectMCP(cfg, mcpRoute)
 	if cfg.AuthMode == "oauth" {
 		if verifier == nil {

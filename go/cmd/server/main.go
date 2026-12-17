@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,6 +26,16 @@ import (
 )
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "stdio" {
+		if err := runStdioCommand(os.Args[2:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 2 {
 		switch os.Args[1] {
 		case "--version", "version":
@@ -31,12 +43,6 @@ func main() {
 			return
 		case "healthcheck":
 			if err := healthcheck(); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
-			return
-		case "stdio":
-			if err := runStdioCommand(); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
@@ -60,7 +66,84 @@ func main() {
 	}
 }
 
-func runStdioCommand() error {
+// stdioFlags are the optional `stdio` command flags. They narrow the
+// environment configuration and can never widen it. Nil slices mean the
+// flag was not given.
+type stdioFlags struct {
+	readOnly   bool
+	toolsets   []mcpserver.Toolset
+	feedScopes []string
+}
+
+// parseStdioFlags parses `stdio` command arguments, failing closed on unknown
+// flags, repeated list flags, invalid values, and positional arguments.
+func parseStdioFlags(args []string, output io.Writer) (stdioFlags, error) {
+	var parsed stdioFlags
+	var toolsetsSet, feedScopesSet bool
+	flags := flag.NewFlagSet("stdio", flag.ContinueOnError)
+	// Parse errors are returned once to the caller rather than printed here;
+	// only --help prints usage.
+	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
+	flags.BoolVar(&parsed.readOnly, "read-only", false, "hide tools that are not read-only, such as metered lookups")
+	flags.Func("toolsets", "comma-separated toolsets to expose: "+joinToolsets(mcpserver.AllToolsets), func(value string) error {
+		if toolsetsSet {
+			return errors.New("may be given only once")
+		}
+		toolsets, err := mcpserver.ParseToolsets(value)
+		if err != nil {
+			return err
+		}
+		parsed.toolsets, toolsetsSet = toolsets, true
+		return nil
+	})
+	flags.Func("feed-scopes", "comma-separated Synthient feed scopes to allow: "+strings.Join(mcpserver.SupportedFeedScopes(), ","), func(value string) error {
+		if feedScopesSet {
+			return errors.New("may be given only once")
+		}
+		scopes, err := mcpserver.ParseFeedScopes(value)
+		if err != nil {
+			return err
+		}
+		parsed.feedScopes, feedScopesSet = scopes, true
+		return nil
+	})
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(output, "Usage: synthient-mcp stdio [--read-only] [--toolsets=<csv>] [--feed-scopes=<csv>]")
+			flags.SetOutput(output)
+			flags.PrintDefaults()
+			return stdioFlags{}, err
+		}
+		return stdioFlags{}, fmt.Errorf("stdio: %w (see synthient-mcp stdio --help)", err)
+	}
+	if flags.NArg() > 0 {
+		return stdioFlags{}, fmt.Errorf("stdio: unexpected argument %q", flags.Arg(0))
+	}
+	return parsed, nil
+}
+
+// narrow applies the flags to cfg; each setting can only narrow.
+func (f stdioFlags) narrow(cfg config.Config) config.Config {
+	cfg.EnabledToolsets = mcpserver.NarrowToolsets(cfg.EnabledToolsets, f.toolsets)
+	cfg.ReadOnly = cfg.ReadOnly || f.readOnly
+	cfg.AllowedFeedScopes = mcpserver.NarrowFeedScopes(cfg.AllowedFeedScopes, f.feedScopes)
+	return cfg
+}
+
+func joinToolsets(toolsets []mcpserver.Toolset) string {
+	names := make([]string, len(toolsets))
+	for index, toolset := range toolsets {
+		names[index] = string(toolset)
+	}
+	return strings.Join(names, ",")
+}
+
+func runStdioCommand(args []string) error {
+	flags, err := parseStdioFlags(args, os.Stderr)
+	if err != nil {
+		return err
+	}
 	apiKey := strings.TrimSpace(os.Getenv("SYNTHIENT_API_KEY"))
 	if apiKey == "" || len(apiKey) > 1024 {
 		return fmt.Errorf("stdio: SYNTHIENT_API_KEY must contain a bounded Synthient API key")
@@ -71,20 +154,29 @@ func runStdioCommand() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return runStdio(ctx, cfg, apiKey)
+	return runStdio(ctx, flags.narrow(cfg), apiKey)
 }
 
 func runStdio(ctx context.Context, cfg config.Config, apiKey string) error {
 	httpClient := &http.Client{Timeout: cfg.RequestTimeout}
 	client := synthient.NewClient(cfg.SynthientBaseURL, apiKey, "", httpClient).WithGRPCEndpoint(cfg.SynthientGRPCEndpoint)
-	server := mcpserver.New(client, mcp.NewSchemaCache(), mcpserver.Options{
-		LegacyToolNames: cfg.LegacyToolNames,
-		SampleTimeout:   cfg.StreamTimeout,
-	})
+	server := mcpserver.New(client, mcp.NewSchemaCache(), stdioOptions(cfg))
 	if err := server.Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
 		return fmt.Errorf("stdio MCP server: %w", err)
 	}
 	return nil
+}
+
+// stdioOptions builds the MCP server options for a stdio session from the
+// (already flag-narrowed) configuration.
+func stdioOptions(cfg config.Config) mcpserver.Options {
+	return mcpserver.Options{
+		LegacyToolNames:   cfg.LegacyToolNames,
+		SampleTimeout:     cfg.StreamTimeout,
+		ReadOnly:          cfg.ReadOnly,
+		Toolsets:          cfg.EnabledToolsets,
+		AllowedFeedScopes: cfg.AllowedFeedScopes,
+	}
 }
 
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
