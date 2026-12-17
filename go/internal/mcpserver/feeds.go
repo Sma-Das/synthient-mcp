@@ -19,26 +19,30 @@ import (
 )
 
 const (
+	defaultSnapshotLimit = 100
+	maxSnapshotLimit     = 500
+	maxCursorLength      = 2048
 	defaultSampleCount   = 10
 	maxSampleCount       = 50
+	maxSampleFilters     = 10
 	defaultSampleTimeout = 10
-	maxSampleTimeout     = 15
-	maxSampleOutputBytes = 1 << 20
-	// sampleEnvelopeBytes is reserved from the sample budget for the response
-	// fields around the events and the MCP result envelope.
-	sampleEnvelopeBytes = 4 << 10
-	maxDescriptorBytes  = 1 << 20
-	maxSchemaFiles      = 1000
-	maxSchemaServices   = 500
-	maxSchemaMethods    = 5000
+	// defaultMaxSampleTimeout caps timeout_seconds when Options.SampleTimeout
+	// is unset; maxSampleTimeoutLimit bounds any configured cap.
+	defaultMaxSampleTimeout = 15
+	maxSampleTimeoutLimit   = 30
+	maxSchemaFiles          = 1000
+	maxSchemaServices       = 500
+	maxSchemaMethods        = 5000
 )
 
+// FeedStream describes a Synthient feed. Aliases are accepted for backwards
+// compatibility by normalizeFeedStream; tool schemas list canonical names.
 type FeedStream struct {
-	Name          string   `json:"name"`
-	Aliases       []string `json:"aliases"`
-	Description   string   `json:"description"`
-	RequiredScope string   `json:"required_scope"`
-	Live          bool     `json:"live"`
+	Name          string
+	Aliases       []string
+	Description   string
+	RequiredScope string
+	Live          bool
 }
 
 var feedStreams = []FeedStream{
@@ -51,43 +55,50 @@ var feedStreams = []FeedStream{
 	{Name: "honeypot_adb", Aliases: []string{"helios_adb", "adb"}, Description: "Android Debug Bridge shell commands captured by Helios sensors.", RequiredScope: "HONEYPOT_ADB_FEED", Live: false},
 }
 
+type FeedStreamItem struct {
+	Name          string `json:"name"`
+	Description   string `json:"description,omitempty"`
+	RequiredScope string `json:"required_scope"`
+	Live          bool   `json:"live"`
+}
+
 type ListFeedStreamsOutput struct {
-	Streams []FeedStream `json:"streams"`
+	Streams []FeedStreamItem `json:"streams"`
 }
 
 type ListFeedSnapshotsInput struct {
-	Stream string `json:"stream" jsonschema:"feed stream name"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"page size from 1 to 500; defaults to 100"`
-	Cursor string `json:"cursor,omitempty" jsonschema:"pagination token from next_cursor"`
+	Stream string `json:"stream"`
+	Limit  int    `json:"limit,omitempty"`
+	Cursor string `json:"cursor,omitempty"`
 }
 
 type FeedSnapshotMetaInput struct {
-	Stream string `json:"stream" jsonschema:"feed stream name"`
-	Date   string `json:"date" jsonschema:"latest, YYYY-MM-DD, or YYYY-MM-DD/HH"`
+	Stream string `json:"stream"`
+	Date   string `json:"date"`
 }
 
 type SampleStreamInput struct {
-	Stream         string            `json:"stream" jsonschema:"live feed stream name"`
-	Count          int               `json:"count,omitempty" jsonschema:"matching events to collect; defaults to 10 and maximum 50"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty" jsonschema:"deadline in seconds; defaults to 10 and maximum 15"`
-	Filters        map[string]string `json:"filters,omitempty" jsonschema:"up to 10 exact-match field filters; nested fields use dot notation"`
+	Stream         string            `json:"stream"`
+	Count          int               `json:"count,omitempty"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+	Filters        map[string]string `json:"filters,omitempty"`
 }
 
 type SampleStreamOutput struct {
 	Stream    string           `json:"stream"`
 	Count     int              `json:"count"`
-	Events    []map[string]any `json:"events"`
-	Truncated bool             `json:"truncated"`
+	Events    []map[string]any `json:"events,omitempty"`
+	Truncated bool             `json:"truncated,omitempty"`
 }
 
 type GRPCSchemaInput struct {
-	Symbols           []string `json:"symbols,omitempty" jsonschema:"up to 25 fully-qualified service or message names; omit to list exposed services"`
-	IncludeDescriptor bool     `json:"include_descriptor,omitempty" jsonschema:"include descriptor JSON when it is at most 1 MiB"`
+	Symbols           []string `json:"symbols,omitempty"`
+	IncludeDescriptor bool     `json:"include_descriptor,omitempty"`
 }
 
 type GRPCFile struct {
 	Name    string `json:"name"`
-	Package string `json:"package"`
+	Package string `json:"package,omitempty"`
 }
 
 type GRPCMethod struct {
@@ -98,66 +109,109 @@ type GRPCMethod struct {
 
 type GRPCService struct {
 	Name    string       `json:"name"`
-	Methods []GRPCMethod `json:"methods"`
+	Methods []GRPCMethod `json:"methods,omitempty"`
 }
 
 type GRPCSchemaOutput struct {
-	Endpoint       string        `json:"endpoint"`
-	Symbols        []string      `json:"symbols"`
-	Files          []GRPCFile    `json:"files"`
-	Services       []GRPCService `json:"services"`
+	Endpoint       string        `json:"endpoint,omitempty"`
+	Symbols        []string      `json:"symbols,omitempty"`
+	Files          []GRPCFile    `json:"files,omitempty"`
+	Services       []GRPCService `json:"services,omitempty"`
 	DescriptorJSON string        `json:"descriptor_json,omitempty"`
 }
 
-func registerFeedTools(server *mcp.Server, client API, options Options) {
-	mcp.AddTool(server, tool("list_feed_streams", "List Synthient feeds", "List supported Synthient snapshot and live feed streams, aliases, and required scopes.", false, nil),
+// effectiveSampleTimeout converts the configured sample timeout to the
+// timeout_seconds cap, between 1 and maxSampleTimeoutLimit.
+func effectiveSampleTimeout(configured time.Duration) int {
+	if configured <= 0 {
+		return defaultMaxSampleTimeout
+	}
+	return min(max(int(configured/time.Second), 1), maxSampleTimeoutLimit)
+}
+
+func registerFeedTools(server *mcp.Server, client API, scope surface) {
+	streams := scope.streams
+	mcp.AddTool(server, tool(toolListFeedStreams, "List Synthient feeds",
+		"List the feed streams this caller may use, with descriptions, required Synthient API scopes, and whether each supports live sampling. Served from a local catalog without a network call.",
+		hintsLocal, emptyInputSchema()),
 		func(context.Context, *mcp.CallToolRequest, EmptyInput) (*mcp.CallToolResult, ListFeedStreamsOutput, error) {
-			return successResult(fmt.Sprintf("Synthient exposes %d feed streams; %d support live sampling.", len(feedStreams), liveStreamCount())), ListFeedStreamsOutput{Streams: feedStreams}, nil
+			output := ListFeedStreamsOutput{Streams: []FeedStreamItem{}}
+			for _, stream := range streams.streams() {
+				output.Streams = append(output.Streams, FeedStreamItem{Name: stream.Name, Description: stream.Description, RequiredScope: stream.RequiredScope, Live: stream.Live})
+			}
+			return successResult(fmt.Sprintf("%d feed streams are available; %d support live sampling.", len(output.Streams), len(streams.live().streams()))), output, nil
 		})
 
-	mcp.AddTool(server, tool("list_feed_snapshots", "List feed snapshots", "List daily and hourly Parquet snapshots for a Synthient feed, newest first, with cursor pagination.", false, nil),
-		func(ctx context.Context, _ *mcp.CallToolRequest, input ListFeedSnapshotsInput) (*mcp.CallToolResult, synthientsdk.FeedSnapshotsPage, error) {
-			stream, err := normalizeFeedStream(input.Stream, false)
+	mcp.AddTool(server, tool(toolListFeedSnapshots, "List feed snapshots",
+		"List a feed stream's daily and hourly Parquet snapshots, newest first, 100 per page by default; pass next_cursor to page. Use get_feed_snapshot_meta for one snapshot's schema and checksum.",
+		hintsRead, feedInputSchema(feedSchemaSnapshots, streams, 0)),
+		func(ctx context.Context, _ *mcp.CallToolRequest, input ListFeedSnapshotsInput) (*mcp.CallToolResult, FeedSnapshotsOutput, error) {
+			stream, err := resolveFeedStream(input.Stream, streams, false)
 			if err != nil {
-				return nil, synthientsdk.FeedSnapshotsPage{}, err
+				return nil, FeedSnapshotsOutput{}, err
 			}
 			limit := input.Limit
 			if limit == 0 {
-				limit = 100
+				limit = defaultSnapshotLimit
 			}
-			if limit < 1 || limit > 500 {
-				return nil, synthientsdk.FeedSnapshotsPage{}, fmt.Errorf("limit must be between 1 and 500")
+			if limit < 1 || limit > maxSnapshotLimit {
+				return nil, FeedSnapshotsOutput{}, fmt.Errorf("limit must be between 1 and %d", maxSnapshotLimit)
 			}
-			if len(input.Cursor) > 2048 {
-				return nil, synthientsdk.FeedSnapshotsPage{}, fmt.Errorf("cursor must not exceed 2048 characters")
+			if len(input.Cursor) > maxCursorLength {
+				return nil, FeedSnapshotsOutput{}, fmt.Errorf("cursor must not exceed %d characters", maxCursorLength)
 			}
 			page, err := client.FeedSnapshots(ctx, stream.Name, limit, input.Cursor)
 			if err != nil {
-				return nil, synthientsdk.FeedSnapshotsPage{}, err
+				return nil, FeedSnapshotsOutput{}, err
 			}
-			return successResult(fmt.Sprintf("Found %d %s snapshots; next cursor present: %t.", len(page.Feeds), stream.Name, page.NextCursor != "")), page, nil
+			output := toFeedSnapshotsOutput(page, stream.Name)
+			if err := fitFeedSnapshots(&output); err != nil {
+				return nil, FeedSnapshotsOutput{}, err
+			}
+			summary := fmt.Sprintf("Found %d %s snapshots; next cursor present: %t.", len(page.Feeds), stream.Name, page.NextCursor != "")
+			if output.Truncated {
+				summary += fmt.Sprintf(" Output truncated to %d snapshots to fit 64 KiB; repeat with limit %d to page without gaps.", len(output.Feeds), max(len(output.Feeds), 1))
+			}
+			return successResult(summary), output, nil
 		})
 
-	mcp.AddTool(server, tool("feed_snapshot_meta", "Get feed snapshot metadata", "Get checksum, byte size, row count, schema, and canonical time for one Synthient Parquet snapshot.", false, nil),
-		func(ctx context.Context, _ *mcp.CallToolRequest, input FeedSnapshotMetaInput) (*mcp.CallToolResult, synthientsdk.FeedSnapshotMeta, error) {
-			stream, err := normalizeFeedStream(input.Stream, false)
+	mcp.AddTool(server, tool(toolGetFeedSnapshotMeta, "Get feed snapshot metadata",
+		"Get one Parquet snapshot's checksum, byte size, row count, column schema, and canonical time. date \"latest\" selects the newest hourly snapshot; use list_feed_snapshots to find other dates.",
+		hintsRead, feedInputSchema(feedSchemaMeta, streams, 0)),
+		func(ctx context.Context, _ *mcp.CallToolRequest, input FeedSnapshotMetaInput) (*mcp.CallToolResult, FeedSnapshotMetaOutput, error) {
+			stream, err := resolveFeedStream(input.Stream, streams, false)
 			if err != nil {
-				return nil, synthientsdk.FeedSnapshotMeta{}, err
+				return nil, FeedSnapshotMetaOutput{}, err
 			}
 			segments, err := snapshotSegments(input.Date)
 			if err != nil {
-				return nil, synthientsdk.FeedSnapshotMeta{}, err
+				return nil, FeedSnapshotMetaOutput{}, err
 			}
 			meta, err := client.FeedSnapshotMeta(ctx, stream.Name, segments)
 			if err != nil {
-				return nil, synthientsdk.FeedSnapshotMeta{}, err
+				return nil, FeedSnapshotMetaOutput{}, err
 			}
-			return successResult(fmt.Sprintf("%s snapshot %s: %d rows, %d bytes, checksum %s.", stream.Name, meta.ID, meta.Rows, meta.Size, meta.Checksum)), meta, nil
+			output := toFeedSnapshotMetaOutput(meta, stream.Name)
+			if err := fitFeedSnapshotMeta(&output); err != nil {
+				return nil, FeedSnapshotMetaOutput{}, err
+			}
+			summary := fmt.Sprintf("%s snapshot %s: %d rows, %d bytes, checksum %s.", stream.Name, fallback(meta.ID, "unknown"), meta.Rows, meta.Size, fallback(meta.Checksum, "unknown"))
+			if output.Truncated {
+				summary += " Schema fields truncated to fit 64 KiB."
+			}
+			return successResult(summary), output, nil
 		})
 
-	mcp.AddTool(server, tool("sample_stream", "Sample a live feed", "Collect a small, bounded, optionally filtered sample from a real-time Synthient feed.", false, nil),
+	if !scope.sample() {
+		return
+	}
+	live := streams.live()
+	maximumTimeout := scope.sampleLimit
+	mcp.AddTool(server, tool(toolSampleStream, "Sample a live feed",
+		"Collect a small, time-bounded sample of real-time events from a live feed, optionally filtered by exact field values. Defaults to 10 events within 10 s. Use list_feed_snapshots for historical data.",
+		hintsRead, feedInputSchema(feedSchemaSample, live, maximumTimeout)),
 		func(ctx context.Context, _ *mcp.CallToolRequest, input SampleStreamInput) (*mcp.CallToolResult, SampleStreamOutput, error) {
-			stream, err := normalizeFeedStream(input.Stream, true)
+			stream, err := resolveFeedStream(input.Stream, live, true)
 			if err != nil {
 				return nil, SampleStreamOutput{}, err
 			}
@@ -167,13 +221,6 @@ func registerFeedTools(server *mcp.Server, client API, options Options) {
 			}
 			if count < 1 || count > maxSampleCount {
 				return nil, SampleStreamOutput{}, fmt.Errorf("count must be between 1 and %d", maxSampleCount)
-			}
-			maximumTimeout := maxSampleTimeout
-			if options.SampleTimeout > 0 {
-				maximumTimeout = int(options.SampleTimeout / time.Second)
-				if maximumTimeout < 1 {
-					maximumTimeout = 1
-				}
 			}
 			timeout := input.TimeoutSeconds
 			if timeout == 0 {
@@ -187,15 +234,23 @@ func registerFeedTools(server *mcp.Server, client API, options Options) {
 			}
 			sampleCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 			defer cancel()
-			events, truncated, err := client.SampleStream(sampleCtx, stream.Name, count, maxSampleOutputBytes-sampleEnvelopeBytes, input.Filters)
+			events, truncated, err := client.SampleStream(sampleCtx, stream.Name, count, maxToolOutputBytes-sampleEnvelopeBytes, input.Filters)
 			if err != nil {
 				return nil, SampleStreamOutput{}, err
 			}
-			output := SampleStreamOutput{Stream: stream.Name, Count: len(events), Events: events, Truncated: truncated}
-			return successResult(fmt.Sprintf("Collected %d matching %s events; truncated: %t.", len(events), stream.Name, truncated)), output, nil
+			output := SampleStreamOutput{Stream: stream.Name, Events: compactEvents(events), Truncated: truncated}
+			output.Count = len(output.Events)
+			if err := fitSample(&output); err != nil {
+				return nil, SampleStreamOutput{}, err
+			}
+			return successResult(fmt.Sprintf("Collected %d matching %s events; truncated: %t.", output.Count, stream.Name, output.Truncated)), output, nil
 		})
+}
 
-	mcp.AddTool(server, tool("grpc_schema", "Inspect Synthient gRPC schema", "Fetch an allowlisted Synthient protobuf schema through TLS gRPC reflection and return a bounded service summary.", false, nil),
+func registerGRPCTool(server *mcp.Server, client API) {
+	mcp.AddTool(server, tool(toolGetGRPCSchema, "Inspect Synthient gRPC schema",
+		"Summarize Synthient's protobuf services and methods through TLS gRPC reflection. Omit symbols to list every exposed service; set include_descriptor only when you need the full descriptor JSON.",
+		hintsRead, grpcInputSchema()),
 		func(ctx context.Context, _ *mcp.CallToolRequest, input GRPCSchemaInput) (*mcp.CallToolResult, GRPCSchemaOutput, error) {
 			if err := validateSymbols(input.Symbols); err != nil {
 				return nil, GRPCSchemaOutput{}, err
@@ -212,6 +267,20 @@ func registerFeedTools(server *mcp.Server, client API, options Options) {
 			}
 			return successResult(fmt.Sprintf("Synthient gRPC reflection returned %d services across %d files.", len(output.Services), len(output.Files))), output, nil
 		})
+}
+
+// resolveFeedStream normalizes a stream name and checks it against the
+// streams this server exposes. The input schema already restricts the name;
+// this check keeps the handler safe on its own.
+func resolveFeedStream(value string, allowed streamSet, requireLive bool) (FeedStream, error) {
+	stream, err := normalizeFeedStream(value, requireLive)
+	if err != nil {
+		return FeedStream{}, err
+	}
+	if !allowed.contains(stream.Name) {
+		return FeedStream{}, fmt.Errorf("feed stream %q is not available for the current scope", stream.Name)
+	}
+	return stream, nil
 }
 
 func normalizeFeedStream(value string, requireLive bool) (FeedStream, error) {
@@ -292,7 +361,7 @@ func grpcSchemaOutput(result synthientsdk.GRPCSchemaResult, includeDescriptor bo
 	if err != nil {
 		return GRPCSchemaOutput{}, err
 	}
-	output := GRPCSchemaOutput{Endpoint: result.Endpoint, Symbols: result.Symbols, Services: services}
+	output := GRPCSchemaOutput{Endpoint: result.Endpoint, Symbols: nonEmptyStrings(result.Symbols), Services: services}
 	for _, file := range files {
 		output.Files = append(output.Files, GRPCFile{Name: file.GetName(), Package: file.GetPackage()})
 	}
@@ -300,18 +369,18 @@ func grpcSchemaOutput(result synthientsdk.GRPCSchemaResult, includeDescriptor bo
 	// serialized summary as a whole.
 	if summary, err := json.Marshal(output); err != nil {
 		return GRPCSchemaOutput{}, fmt.Errorf("encode schema summary: %w", err)
-	} else if len(summary) > maxDescriptorBytes {
-		return GRPCSchemaOutput{}, fmt.Errorf("schema summary exceeds the 1 MiB MCP output limit; request specific symbols")
+	} else if len(summary) > maxToolOutputBytes {
+		return GRPCSchemaOutput{}, fmt.Errorf("schema summary exceeds the 64 KiB tool output limit; request specific symbols")
 	}
 	if includeDescriptor {
 		descriptor, err := protojson.Marshal(result.DescriptorSet)
 		if err != nil {
 			return GRPCSchemaOutput{}, fmt.Errorf("encode descriptor set: %w", err)
 		}
-		if len(descriptor) > maxDescriptorBytes {
-			return GRPCSchemaOutput{}, fmt.Errorf("descriptor JSON exceeds the 1 MiB MCP output limit; request specific symbols or omit include_descriptor")
-		}
 		output.DescriptorJSON = string(descriptor)
+		if len(descriptor) > maxToolOutputBytes || jsonSize(output) > maxToolOutputBytes {
+			return GRPCSchemaOutput{}, fmt.Errorf("descriptor JSON exceeds the 64 KiB tool output limit; request specific symbols or omit include_descriptor")
+		}
 	}
 	return output, nil
 }
@@ -368,14 +437,4 @@ func contains(values []string, target string) bool {
 		}
 	}
 	return false
-}
-
-func liveStreamCount() int {
-	count := 0
-	for _, stream := range feedStreams {
-		if stream.Live {
-			count++
-		}
-	}
-	return count
 }

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	synthientsdk "github.com/synthient/go-synthient/v2"
 )
@@ -42,8 +41,8 @@ func TestLegacyToolNamesAreOptIn(t *testing.T) {
 		options []Options
 		want    []string
 	}{
-		{name: "canonical", want: []string{"feed_snapshot_meta", "get_account", "grpc_schema", "list_feed_snapshots", "list_feed_streams", "lookup_domain", "lookup_ip", "sample_stream"}},
-		{name: "legacy aliases", options: []Options{{LegacyToolNames: true}}, want: []string{"feed_snapshot_meta", "get_account", "grpc_schema", "list_feed_snapshots", "list_feed_streams", "lookup_domain", "lookup_ip", "sample_stream", "synthient_account", "synthient_lookup_domain", "synthient_lookup_ip", "synthient_lookup_ips"}},
+		{name: "canonical", want: canonicalToolNames},
+		{name: "legacy aliases", options: []Options{{LegacyToolNames: true}}, want: allToolNames},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -136,18 +135,37 @@ func TestNormalizeDomain(t *testing.T) {
 	}
 }
 
-func TestToolSchemasAndMeteringAnnotations(t *testing.T) {
-	account := tool("account", "Account", "Account", false, emptyInputSchema())
-	if !account.Annotations.ReadOnlyHint || !account.Annotations.IdempotentHint || *account.Annotations.DestructiveHint {
-		t.Fatalf("account annotations = %#v", account.Annotations)
+func TestToolAnnotationsAreExplicitAndAccurate(t *testing.T) {
+	type hints struct{ readOnly, destructive, idempotent, openWorld bool }
+	read := hints{readOnly: true, idempotent: true, openWorld: true}
+	metered := hints{openWorld: true}
+	want := map[string]hints{
+		"get_account":             read,
+		"lookup_ip":               metered,
+		"lookup_domain":           metered,
+		"list_feed_streams":       {readOnly: true, idempotent: true},
+		"list_feed_snapshots":     read,
+		"get_feed_snapshot_meta":  read,
+		"sample_stream":           read,
+		"get_grpc_schema":         read,
+		"synthient_account":       read,
+		"synthient_lookup_ip":     metered,
+		"synthient_lookup_ips":    metered,
+		"synthient_lookup_domain": metered,
 	}
-	lookup := tool("lookup", "Lookup", "Lookup", true, ipsInputSchema())
-	if lookup.Annotations.ReadOnlyHint || lookup.Annotations.IdempotentHint || !*lookup.Annotations.DestructiveHint {
-		t.Fatalf("lookup annotations = %#v", lookup.Annotations)
+	tools := listTools(t, connect(t, stubAPI{}, Options{LegacyToolNames: true}))
+	if len(tools) != len(want) {
+		t.Fatalf("got %d tools; want %d", len(tools), len(want))
 	}
-	schema, ok := lookup.InputSchema.(*jsonschema.Schema)
-	if !ok || schema.Properties["ips"].MinItems == nil || *schema.Properties["ips"].MinItems != 1 || *schema.Properties["ips"].MaxItems != 1000 {
-		t.Fatalf("batch schema = %#v", lookup.InputSchema)
+	for _, tool := range tools {
+		annotations := tool.Annotations
+		if annotations == nil || annotations.DestructiveHint == nil || annotations.OpenWorldHint == nil {
+			t.Fatalf("%s: hints are not explicit: %#v", tool.Name, annotations)
+		}
+		got := hints{annotations.ReadOnlyHint, *annotations.DestructiveHint, annotations.IdempotentHint, *annotations.OpenWorldHint}
+		if got != want[tool.Name] {
+			t.Errorf("%s: hints = %+v; want %+v", tool.Name, got, want[tool.Name])
+		}
 	}
 }
 

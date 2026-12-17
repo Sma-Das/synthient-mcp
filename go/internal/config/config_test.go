@@ -2,8 +2,11 @@ package config
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Sma-Das/synthient-mcp/go/internal/mcpserver"
 )
 
 func lookupValues(values map[string]string) func(string) (string, bool) {
@@ -35,6 +38,77 @@ func TestLoadFromDefaults(t *testing.T) {
 	}
 	if cfg.StreamTimeout != 15*time.Second || cfg.WriteTimeout != 20*time.Second {
 		t.Fatalf("unexpected operation timeouts: %+v", cfg)
+	}
+	if cfg.EnabledToolsets != nil || cfg.ReadOnly || cfg.AllowedFeedScopes != nil {
+		t.Fatalf("unexpected scoping defaults: toolsets=%#v readOnly=%t feeds=%#v", cfg.EnabledToolsets, cfg.ReadOnly, cfg.AllowedFeedScopes)
+	}
+}
+
+func TestLoadFromTreatsBlankScopingAsUnrestricted(t *testing.T) {
+	for _, value := range []string{"", "  "} {
+		cfg, err := LoadFrom(lookupValues(map[string]string{
+			"ENABLED_TOOLSETS":      value,
+			"SYNTHIENT_FEED_SCOPES": value,
+			"READ_ONLY":             "",
+		}))
+		if err != nil {
+			t.Fatalf("value %q: %v", value, err)
+		}
+		if cfg.EnabledToolsets != nil || cfg.AllowedFeedScopes != nil || cfg.ReadOnly {
+			t.Fatalf("value %q: toolsets=%#v feeds=%#v readOnly=%t", value, cfg.EnabledToolsets, cfg.AllowedFeedScopes, cfg.ReadOnly)
+		}
+	}
+}
+
+func TestLoadFromParsesScoping(t *testing.T) {
+	cfg, err := LoadFrom(lookupValues(map[string]string{
+		"ENABLED_TOOLSETS":      " Account, feeds ,account",
+		"READ_ONLY":             "true",
+		"SYNTHIENT_FEED_SCOPES": "proxy_feeds, HONEYPOT_DNS_FEED,PROXY_FEEDS",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []mcpserver.Toolset{mcpserver.ToolsetAccount, mcpserver.ToolsetFeeds}; !reflect.DeepEqual(cfg.EnabledToolsets, want) {
+		t.Fatalf("toolsets = %#v; want %#v", cfg.EnabledToolsets, want)
+	}
+	if !cfg.ReadOnly {
+		t.Fatal("READ_ONLY=true was not applied")
+	}
+	if want := []string{"PROXY_FEEDS", "HONEYPOT_DNS_FEED"}; !reflect.DeepEqual(cfg.AllowedFeedScopes, want) {
+		t.Fatalf("feed scopes = %#v; want %#v", cfg.AllowedFeedScopes, want)
+	}
+
+	cfg, err = LoadFrom(lookupValues(map[string]string{
+		"ENABLED_TOOLSETS": "account,lookup,feeds,grpc",
+		"READ_ONLY":        "false",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.EnabledToolsets, mcpserver.AllToolsets) || cfg.ReadOnly {
+		t.Fatalf("toolsets=%#v readOnly=%t", cfg.EnabledToolsets, cfg.ReadOnly)
+	}
+}
+
+func TestLoadFromRejectsInvalidScoping(t *testing.T) {
+	for _, test := range []struct {
+		name, value, want string
+	}{
+		{"ENABLED_TOOLSETS", "bogus", "ENABLED_TOOLSETS"},
+		{"ENABLED_TOOLSETS", "account,,feeds", "ENABLED_TOOLSETS"},
+		{"ENABLED_TOOLSETS", "account,", "ENABLED_TOOLSETS"},
+		{"ENABLED_TOOLSETS", "lookups", "ENABLED_TOOLSETS"},
+		{"READ_ONLY", "maybe", "READ_ONLY"},
+		{"READ_ONLY", "yes", "READ_ONLY"},
+		{"SYNTHIENT_FEED_SCOPES", "proxies", "SYNTHIENT_FEED_SCOPES"},
+		{"SYNTHIENT_FEED_SCOPES", "PROXY_FEEDS,,TORRENTS_FEED", "SYNTHIENT_FEED_SCOPES"},
+		{"SYNTHIENT_FEED_SCOPES", "synthient:feeds", "SYNTHIENT_FEED_SCOPES"},
+	} {
+		_, err := LoadFrom(lookupValues(map[string]string{test.name: test.value}))
+		if err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s=%q error = %v; want an error naming %s", test.name, test.value, err, test.want)
+		}
 	}
 }
 

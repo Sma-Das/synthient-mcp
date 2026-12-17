@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Sma-Das/synthient-mcp/go/internal/mcpserver"
 )
 
 var defaultAllowedHosts = []string{"localhost", "127.0.0.1", "::1"}
@@ -33,6 +35,13 @@ type Config struct {
 	ForwardClientIP       bool
 	CORSEnabled           bool
 	LegacyToolNames       bool
+	// EnabledToolsets limits the exposed toolsets; nil enables all of them.
+	EnabledToolsets []mcpserver.Toolset
+	// ReadOnly hides tools that are not read-only, such as metered lookups.
+	ReadOnly bool
+	// AllowedFeedScopes limits feed tools to streams whose required Synthient
+	// scope is listed; nil allows every stream.
+	AllowedFeedScopes     []string
 	RequestTimeout        time.Duration
 	StreamTimeout         time.Duration
 	ReadTimeout           time.Duration
@@ -147,6 +156,18 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	readOnly, err := boolean(lookup, "READ_ONLY", false)
+	if err != nil {
+		return Config{}, err
+	}
+	enabledToolsets, err := toolsets(lookup, "ENABLED_TOOLSETS")
+	if err != nil {
+		return Config{}, err
+	}
+	allowedFeedScopes, err := feedScopes(lookup, "SYNTHIENT_FEED_SCOPES")
+	if err != nil {
+		return Config{}, err
+	}
 	if corsEnabled && len(allowedOrigins) == 0 {
 		return Config{}, fmt.Errorf("ALLOWED_ORIGINS is required when CORS_ENABLED is true")
 	}
@@ -227,6 +248,9 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		ForwardClientIP:       forwardClientIP,
 		CORSEnabled:           corsEnabled,
 		LegacyToolNames:       legacyToolNames,
+		EnabledToolsets:       enabledToolsets,
+		ReadOnly:              readOnly,
+		AllowedFeedScopes:     allowedFeedScopes,
 		RequestTimeout:        time.Duration(timeoutMS) * time.Millisecond,
 		StreamTimeout:         time.Duration(streamTimeoutMS) * time.Millisecond,
 		ReadTimeout:           time.Duration(readTimeoutMS) * time.Millisecond,
@@ -317,6 +341,34 @@ func boolean(lookup func(string) (string, bool), name string, fallback bool) (bo
 	parsed, err := strconv.ParseBool(value)
 	if err != nil {
 		return false, fmt.Errorf("%s must be true or false", name)
+	}
+	return parsed, nil
+}
+
+// toolsets parses an optional toolset list; unset or blank means all
+// toolsets (nil).
+func toolsets(lookup func(string) (string, bool), name string) ([]mcpserver.Toolset, error) {
+	value, ok := lookup(name)
+	if !ok || strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	parsed, err := mcpserver.ParseToolsets(value)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return parsed, nil
+}
+
+// feedScopes parses an optional Synthient feed scope list; unset or blank
+// means every feed stream (nil).
+func feedScopes(lookup func(string) (string, bool), name string) ([]string, error) {
+	value, ok := lookup(name)
+	if !ok || strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	parsed, err := mcpserver.ParseFeedScopes(value)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	return parsed, nil
 }

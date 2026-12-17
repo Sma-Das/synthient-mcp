@@ -17,15 +17,11 @@ import (
 type EmptyInput struct{}
 
 type IPLookupInput struct {
-	IPs []string `json:"ips" jsonschema:"IPv4 or IPv6 addresses to enrich, up to 1000 entries"`
+	IPs []string `json:"ips"`
 }
 
 type DomainInput struct {
-	Domain string `json:"domain" jsonschema:"Domain name to inspect, such as example.com"`
-}
-
-type IPLookupOutput struct {
-	IPs []synthientsdk.IP `json:"ips"`
+	Domain string `json:"domain"`
 }
 
 type API interface {
@@ -39,16 +35,43 @@ type API interface {
 	GRPCSchema(context.Context, []string) (synthientsdk.GRPCSchemaResult, error)
 }
 
+// Options configures which tools a server exposes and how they behave.
 type Options struct {
+	// LegacyToolNames also registers the v0.1 tool aliases.
 	LegacyToolNames bool
-	SampleTimeout   time.Duration
+	// SampleTimeout caps sample_stream's timeout_seconds; zero means 15 s.
+	SampleTimeout time.Duration
+	// ReadOnly hides tools that are not read-only, such as metered lookups.
+	ReadOnly bool
+	// Toolsets limits the exposed toolsets: nil exposes all of them and a
+	// non-nil empty slice exposes none.
+	Toolsets []Toolset
+	// AllowedFeedScopes limits feed tools to streams whose required scope is
+	// listed: nil allows every stream and a non-nil empty slice allows none.
+	AllowedFeedScopes []string
 }
 
+const (
+	toolGetAccount          = "get_account"
+	toolLookupIP            = "lookup_ip"
+	toolLookupDomain        = "lookup_domain"
+	toolListFeedStreams     = "list_feed_streams"
+	toolListFeedSnapshots   = "list_feed_snapshots"
+	toolGetFeedSnapshotMeta = "get_feed_snapshot_meta"
+	toolSampleStream        = "sample_stream"
+	toolGetGRPCSchema       = "get_grpc_schema"
+
+	maxLookupIPs = 1000
+)
+
+// New builds an MCP server exposing the tools that options permit. Its
+// instructions describe only those tools.
 func New(client API, schemaCache *mcp.SchemaCache, optionValues ...Options) *mcp.Server {
 	var options Options
 	if len(optionValues) > 0 {
 		options = optionValues[0]
 	}
+	scope := newSurface(options)
 	server := mcp.NewServer(
 		&mcp.Implementation{
 			Name:    "synthient-mcp-go",
@@ -56,107 +79,160 @@ func New(client API, schemaCache *mcp.SchemaCache, optionValues ...Options) *mcp
 			Version: buildinfo.Version,
 		},
 		&mcp.ServerOptions{
-			Instructions: "Use these tools to enrich IP addresses, inspect domain honeypot activity, discover feed snapshots, collect small live-feed samples, inspect protobuf services, and check account scopes and quota. Intelligence lookups are metered and can consume account credit.",
+			Instructions: scope.instructions(),
 			Capabilities: &mcp.ServerCapabilities{},
 			SchemaCache:  schemaCache,
 		},
 	)
 
-	mcp.AddTool(server, tool(
-		"get_account",
-		"Get Synthient account",
-		"Return account ownership, granted API scopes, remaining lookup credits, and quota reset timing for the supplied Synthient API key.",
-		false,
-		emptyInputSchema(),
-	), func(ctx context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, synthientsdk.Account, error) {
-		value, err := client.Account(ctx)
-		if err != nil {
-			return nil, synthientsdk.Account{}, err
-		}
-		return successResult(accountSummary(value)), value, nil
-	})
-
-	mcp.AddTool(server, tool(
-		"lookup_ip",
-		"Look up IP intelligence",
-		"Enrich 1 to 1,000 IPv4 or IPv6 addresses with Synthient intelligence. A successful lookup consumes lookup credit; multiple addresses use discounted batch billing.",
-		true,
-		ipsInputSchema(),
-	), func(ctx context.Context, _ *mcp.CallToolRequest, input IPLookupInput) (*mcp.CallToolResult, IPLookupOutput, error) {
-		if len(input.IPs) < 1 || len(input.IPs) > 1000 {
-			return nil, IPLookupOutput{}, fmt.Errorf("ips must contain between 1 and 1000 entries")
-		}
-		ips := make([]string, len(input.IPs))
-		for index, item := range input.IPs {
-			ip, err := normalizeIP(item)
-			if err != nil {
-				return nil, IPLookupOutput{}, fmt.Errorf("ips[%d]: %w", index, err)
-			}
-			ips[index] = ip
-		}
-
-		var values []synthientsdk.IP
-		if len(ips) == 1 {
-			value, err := client.LookupIP(ctx, ips[0])
-			if err != nil {
-				return nil, IPLookupOutput{}, err
-			}
-			values = []synthientsdk.IP{value}
-		} else {
-			var err error
-			values, err = client.LookupIPs(ctx, ips)
-			if err != nil {
-				return nil, IPLookupOutput{}, err
-			}
-		}
-		return successResult(ipSummary(values)), IPLookupOutput{IPs: values}, nil
-	})
-
-	mcp.AddTool(server, tool(
-		"lookup_domain",
-		"Look up domain intelligence",
-		"Return Synthient Helios honeypot intelligence for a domain. A successful lookup consumes lookup credit.",
-		true,
-		domainInputSchema(),
-	), func(ctx context.Context, _ *mcp.CallToolRequest, input DomainInput) (*mcp.CallToolResult, synthientsdk.Domain, error) {
-		domain, err := normalizeDomain(input.Domain)
-		if err != nil {
-			return nil, synthientsdk.Domain{}, err
-		}
-		value, err := client.LookupDomain(ctx, domain)
-		if err != nil {
-			return nil, synthientsdk.Domain{}, err
-		}
-		return successResult(domainSummary(value)), value, nil
-	})
-
-	registerFeedTools(server, client, options)
-	if options.LegacyToolNames {
-		registerLegacyTools(server, client)
+	if scope.account() {
+		registerAccountTool(server, client)
 	}
-
+	if scope.lookup() {
+		registerLookupTools(server, client)
+	}
+	if scope.feeds() {
+		registerFeedTools(server, client, scope)
+	}
+	if scope.grpc() {
+		registerGRPCTool(server, client)
+	}
+	if options.LegacyToolNames {
+		registerLegacyTools(server, client, scope)
+	}
 	return server
 }
 
-func tool(name, title, description string, metered bool, inputSchema *jsonschema.Schema) *mcp.Tool {
-	readOnly := !metered
-	destructive := metered
-	openWorld := true
-	tool := &mcp.Tool{
+func registerAccountTool(server *mcp.Server, client API) {
+	mcp.AddTool(server, tool(toolGetAccount, "Get Synthient account",
+		"Get the caller's Synthient account: identity, organization, granted API scopes, remaining lookup credits, and quota reset time. Free: does not consume lookup credits.",
+		hintsRead, emptyInputSchema()),
+		func(ctx context.Context, _ *mcp.CallToolRequest, _ EmptyInput) (*mcp.CallToolResult, AccountOutput, error) {
+			value, err := client.Account(ctx)
+			if err != nil {
+				return nil, AccountOutput{}, err
+			}
+			output := toAccountOutput(value)
+			if err := fitAccount(&output); err != nil {
+				return nil, AccountOutput{}, err
+			}
+			return successResult(accountSummary(value)), output, nil
+		})
+}
+
+func registerLookupTools(server *mcp.Server, client API) {
+	mcp.AddTool(server, tool(toolLookupIP, "Look up IP intelligence",
+		"Enrich IPv4/IPv6 addresses with network, location, risk score, behavior, and proxy or VPN provider intelligence. Metered: consumes lookup credits; batches bill at a discount. Use lookup_domain for domains.",
+		hintsMetered, ipsInputSchema()),
+		func(ctx context.Context, _ *mcp.CallToolRequest, input IPLookupInput) (*mcp.CallToolResult, IPLookupOutput, error) {
+			values, err := lookupIPs(ctx, client, input.IPs)
+			if err != nil {
+				return nil, IPLookupOutput{}, err
+			}
+			ips, total, truncated, err := toIPOutputs(values, maxToolOutputBytes)
+			if err != nil {
+				return nil, IPLookupOutput{}, err
+			}
+			summary := ipSummary(values)
+			if truncated {
+				summary += fmt.Sprintf(" Output truncated to %d of %d addresses to fit 64 KiB; look up the rest in smaller batches.", len(ips), total)
+			}
+			return successResult(summary), IPLookupOutput{IPs: ips, Total: total, Truncated: truncated}, nil
+		})
+
+	mcp.AddTool(server, tool(toolLookupDomain, "Look up domain intelligence",
+		"Get Helios honeypot activity for one domain: event and unique-IP counts, top ASN, subdomains, ports, countries, hourly series, and recent events. Metered: consumes lookup credits. Use lookup_ip for addresses.",
+		hintsMetered, domainInputSchema()),
+		func(ctx context.Context, _ *mcp.CallToolRequest, input DomainInput) (*mcp.CallToolResult, DomainOutput, error) {
+			output, value, err := lookupDomain(ctx, client, input.Domain)
+			if err != nil {
+				return nil, DomainOutput{}, err
+			}
+			return successResult(domainSummary(value)), output, nil
+		})
+}
+
+// lookupIPs validates and normalizes addresses, then looks them up with
+// the single-address endpoint when there is one and the batch otherwise.
+func lookupIPs(ctx context.Context, client API, raw []string) ([]synthientsdk.IP, error) {
+	ips, err := normalizeIPs(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 1 {
+		value, err := client.LookupIP(ctx, ips[0])
+		if err != nil {
+			return nil, err
+		}
+		return []synthientsdk.IP{value}, nil
+	}
+	return client.LookupIPs(ctx, ips)
+}
+
+func normalizeIPs(raw []string) ([]string, error) {
+	if len(raw) < 1 || len(raw) > maxLookupIPs {
+		return nil, fmt.Errorf("ips must contain between 1 and %d entries", maxLookupIPs)
+	}
+	ips := make([]string, len(raw))
+	for index, item := range raw {
+		ip, err := normalizeIP(item)
+		if err != nil {
+			return nil, fmt.Errorf("ips[%d]: %w", index, err)
+		}
+		ips[index] = ip
+	}
+	return ips, nil
+}
+
+func lookupDomain(ctx context.Context, client API, raw string) (DomainOutput, synthientsdk.Domain, error) {
+	domain, err := normalizeDomain(raw)
+	if err != nil {
+		return DomainOutput{}, synthientsdk.Domain{}, err
+	}
+	value, err := client.LookupDomain(ctx, domain)
+	if err != nil {
+		return DomainOutput{}, synthientsdk.Domain{}, err
+	}
+	output := toDomainOutput(value)
+	if err := fitDomain(&output); err != nil {
+		return DomainOutput{}, synthientsdk.Domain{}, err
+	}
+	return output, value, nil
+}
+
+// toolHints holds a tool's behavior annotations. Every tool states all four
+// hints explicitly; none of them deletes or overwrites anything, so
+// destructiveHint is always false.
+type toolHints struct {
+	readOnly   bool
+	idempotent bool
+	openWorld  bool
+}
+
+var (
+	// hintsRead marks free reads from the Synthient API.
+	hintsRead = toolHints{readOnly: true, idempotent: true, openWorld: true}
+	// hintsLocal marks reads served from the server's static catalog.
+	hintsLocal = toolHints{readOnly: true, idempotent: true, openWorld: false}
+	// hintsMetered marks lookups that consume account credit on each call:
+	// not read-only or idempotent, but not destructive either.
+	hintsMetered = toolHints{readOnly: false, idempotent: false, openWorld: true}
+)
+
+func tool(name, title, description string, hints toolHints, inputSchema *jsonschema.Schema) *mcp.Tool {
+	destructive, openWorld := false, hints.openWorld
+	return &mcp.Tool{
 		Name:        name,
 		Title:       title,
 		Description: description,
+		InputSchema: inputSchema,
 		Annotations: &mcp.ToolAnnotations{
-			ReadOnlyHint:    readOnly,
+			ReadOnlyHint:    hints.readOnly,
 			DestructiveHint: &destructive,
-			IdempotentHint:  !metered,
+			IdempotentHint:  hints.idempotent,
 			OpenWorldHint:   &openWorld,
 		},
 	}
-	if inputSchema != nil {
-		tool.InputSchema = inputSchema
-	}
-	return tool
 }
 
 func accountSummary(account synthientsdk.Account) string {
@@ -224,35 +300,4 @@ func normalizeDomain(value string) (string, error) {
 
 func asciiLetterOrDigit(value byte) bool {
 	return value >= 'a' && value <= 'z' || value >= '0' && value <= '9'
-}
-
-func emptyInputSchema() *jsonschema.Schema {
-	return &jsonschema.Schema{Type: "object", AdditionalProperties: rejectSchema()}
-}
-
-func ipsInputSchema() *jsonschema.Schema {
-	minimum, maximum := 1, 1000
-	return objectInputSchema(map[string]*jsonschema.Schema{
-		"ips": {Type: "array", Items: ipStringSchema(), MinItems: &minimum, MaxItems: &maximum},
-	}, []string{"ips"})
-}
-
-func domainInputSchema() *jsonschema.Schema {
-	minimum, maximum := 1, 254
-	return objectInputSchema(map[string]*jsonschema.Schema{
-		"domain": {Type: "string", MinLength: &minimum, MaxLength: &maximum, Pattern: `^[A-Za-z0-9.-]+$`, Description: "ASCII or punycode domain name"},
-	}, []string{"domain"})
-}
-
-func ipStringSchema() *jsonschema.Schema {
-	minimum, maximum := 2, 45
-	return &jsonschema.Schema{Type: "string", MinLength: &minimum, MaxLength: &maximum, Pattern: `^[0-9A-Fa-f:.]+$`, Description: "IPv4 or IPv6 address"}
-}
-
-func objectInputSchema(properties map[string]*jsonschema.Schema, required []string) *jsonschema.Schema {
-	return &jsonschema.Schema{Type: "object", Properties: properties, Required: required, AdditionalProperties: rejectSchema()}
-}
-
-func rejectSchema() *jsonschema.Schema {
-	return &jsonschema.Schema{Not: &jsonschema.Schema{}}
 }

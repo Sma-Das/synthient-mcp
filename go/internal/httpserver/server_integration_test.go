@@ -141,9 +141,9 @@ func TestMCPServerNegotiatesModernProtocolAndCallsTool(t *testing.T) {
 		}
 	}
 	wantNames := []string{
-		"feed_snapshot_meta",
 		"get_account",
-		"grpc_schema",
+		"get_feed_snapshot_meta",
+		"get_grpc_schema",
 		"list_feed_snapshots",
 		"list_feed_streams",
 		"lookup_domain",
