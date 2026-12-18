@@ -2,6 +2,35 @@
 
 Notable changes are recorded here. This project follows semantic versioning.
 
+## 2.0.0 - 2026-12-18
+
+### Breaking
+
+- Rename `feed_snapshot_meta` to `get_feed_snapshot_meta` and `grpc_schema` to `get_grpc_schema`. The old names are not kept as aliases; update client prompts and tool allowlists.
+- Structured results use compact output types instead of the raw Synthient SDK models: null, empty, internal-identifier, and UI-only fields are omitted, and `list_feed_streams` no longer returns `aliases`. Clients that read those fields, or expect empty arrays and `false` flags to be present, must treat them as optional.
+- Every tool's output is capped at 64 KiB, down from 1 MiB for `sample_stream` and `grpc_schema` descriptors. Output over the cap is trimmed and marked `truncated: true`, or returns a tool error when it cannot be trimmed.
+- The HTTP `/mcp` endpoint rejects unknown, repeated, or invalid query parameters with HTTP 400.
+- OAuth tokens that carry `synthient:account`, `synthient:lookup`, `synthient:feeds`, `synthient:grpc`, `synthient:read`, or individual Synthient feed scopes now see only the tools those scopes grant. Tokens with none of these scopes keep the server-configured surface.
+- `synthient-mcp stdio` rejects unknown flags and extra arguments.
+
+### Added
+
+- Server-wide tool scoping with `ENABLED_TOOLSETS`, `READ_ONLY`, and `SYNTHIENT_FEED_SCOPES`, per-connection narrowing with `/mcp?read_only=true&toolsets=...`, and matching `--read-only`, `--toolsets`, and `--feed-scopes` flags for `stdio`. Each layer can only narrow the surface; hidden tools are not registered.
+- Protected Resource Metadata advertises the toolset and feed scopes in `scopes_supported`.
+- Every tool declares all four MCP annotations. Lookups are marked metered (`readOnlyHint: false`, `idempotentHint: false`); `list_feed_streams` is the only tool with `openWorldHint: false`.
+- Input schemas list the allowed feed streams for the caller, and server instructions describe only the tools the caller can use.
+
+### Changed
+
+- `sample_stream` accepts `timeout_seconds` up to `STREAM_TIMEOUT_MS` (capped at 30 s) instead of a fixed 15 s.
+- `list_feed_streams` lists only the streams the caller may use, and `sample_stream` appears only when an allowed stream supports live sampling.
+- Tool descriptions are rewritten to guide tool selection and paging.
+
+### Security
+
+- Upgrade `golang.org/x/net` to v0.64.0 for GO-2026-7051.
+- Require Go 1.26.12 or newer, the first 1.26 release with the `net/http` and `mime/multipart` fixes for GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051, and GO-2026-7052.
+
 ## 1.1.0 - 2026-11-26
 
 ### Security
